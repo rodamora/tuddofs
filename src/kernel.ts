@@ -303,6 +303,7 @@ export interface DeleteResult {
 export interface CaptureBytesWrite {
   readonly path: string
   readonly bytes: Buffer | Uint8Array | string
+  readonly mode?: 0o644 | 0o755
 }
 
 /**
@@ -318,6 +319,7 @@ export interface CaptureUploadedWrite {
   readonly path: string
   readonly sha256: string
   readonly sizeBytes: number | bigint
+  readonly mode?: 0o644 | 0o755
 }
 
 /** One file observed on a target, in whichever way its bytes reached storage (§7.3 step 4, §8.2). */
@@ -2009,9 +2011,18 @@ export function createTuddoFs(inputOptions: TuddoFsOptions): TuddoFsKernel {
     validateMountKey(input.mount, context)
     const writes = input.writes.map(entry => {
       const path = validatePath(entry.path, context)
+      if (entry.mode !== undefined && entry.mode !== 0o644 && entry.mode !== 0o755)
+        throw new StorageError('Capture mode must be 0o644 or 0o755', context)
       if ('bytes' in entry) {
         const bytes = bytesFor(entry.bytes)
-        return { path, bytes, sha256: hashSha256(bytes), sizeBytes: BigInt(bytes.length), uploaded: false as const }
+        return {
+          path,
+          bytes,
+          sha256: hashSha256(bytes),
+          sizeBytes: BigInt(bytes.length),
+          mode: entry.mode,
+          uploaded: false as const,
+        }
       }
       if (!CAS_SHA256.test(entry.sha256))
         throw new StorageError('Direct-upload capture requires a lowercase hexadecimal sha256', context)
@@ -2020,6 +2031,7 @@ export function createTuddoFs(inputOptions: TuddoFsOptions): TuddoFsKernel {
         bytes: null,
         sha256: entry.sha256,
         sizeBytes: BigInt(entry.sizeBytes),
+        mode: entry.mode,
         uploaded: true as const,
       }
     })
@@ -2080,8 +2092,9 @@ export function createTuddoFs(inputOptions: TuddoFsOptions): TuddoFsKernel {
         for (const entry of writes) for (const masked of findMaskedPaths(entry.path, next)) next.delete(masked)
         for (const entry of writes) {
           const current = heads.get(entry.path)
+          const mode = entry.mode ?? current?.mode ?? 0o644
           if (current?.sha256 === entry.sha256) {
-            next.set(entry.path, current)
+            next.set(entry.path, current.mode === mode ? current : { ...current, mode })
             continue
           }
           next.set(entry.path, {
@@ -2097,7 +2110,7 @@ export function createTuddoFs(inputOptions: TuddoFsOptions): TuddoFsKernel {
             ),
             sha256: entry.sha256,
             sizeBytes: entry.sizeBytes,
-            mode: current?.mode ?? 420,
+            mode,
           })
         }
         for (const entry of writes) {
