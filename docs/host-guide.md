@@ -298,32 +298,48 @@ Core ships no storage SDK. `BlobStore` is a five-verb SPI; the reference impleme
 The engine (`tuddofs/internal`) materializes governed mounts onto a real disk. See the README for the API; the host-side obligations are:
 
 - **`exec` confines the filesystem, not the host.** `readFile`, `writeFile`, and `mkdir` refuse paths outside the workspace root and never follow a symlink out of it. `exec` runs a real shell as the target's user, with that user's network and credentials. For the local target, that user is your server process. Untrusted code gets a sandbox and its own target — this is a deployment decision the package cannot make for you.
-- **Targets need GNU coreutils.** `materialize()` probes for them and fails at acquire rather than capturing nothing later. Busybox images do not qualify. A target may declare extra binaries (the SSH target requires GNU `tar` for batch transfers), and `curl` joins the probe under the `'presigned'` transport — all folded into the same acquire-time check.
+- **Targets need GNU coreutils.** `materialize()` probes for them and fails at acquire rather than capturing nothing later. Busybox images do not qualify. The engine requires `sha256sum`, `find`, `xargs`, `date`, and `touch`; `cp` joins the probe when `cacheDir` is set, and `curl` under the `'presigned'` transport. A target may declare extra binaries (the SSH target requires GNU `tar` for batch transfers), all folded into the same acquire-time check.
 - **Call `reconcile()` at turn end.** Deletions are applied only there. An agent loop that never reconciles accumulates files the kernel still believes exist.
-- **Handle `onCaptureFailed`.** A failed scan is an error event, never an empty diff. Surface it; a target that has stopped capturing looks exactly like an agent that stopped writing.
-- **One workspace per session.** Warm re-acquire is index-driven and cheap; sharing a root between sessions is not a supported configuration.
+- **A `mass-delete` skip needs a decision before `allowMassDelete`.** The guard holds back deletes when a full scan would remove most of a mount at once, which is what a volume mounted over the workspace, a half-finished restore, or a moved folder looks like. Those deletes stay pending while the rest of the mount commits. Look at the listed paths first. Pass `reconcile({ allowMassDelete: true })` only once a person or your deletion policy has confirmed they are meant. `limits.massDelete: false` removes this check for every mount, so set it only when your own process already guards against that case.
+- **Handle `onCaptureFailed` and `onSkipped`.** A failed scan is an error event, never an empty diff. `onSkipped` reports files the engine does not capture (`read-only`, `symlink`, `too-large`, `in-flux`, `unreadable`, `invalid-path`, `error`, `mass-delete`), each once until a full scan sees it clear. Surface both; a file that is silently not captured looks exactly like one the agent never wrote.
+- **Call `close()` before discarding an engine.** It stops the watcher and waits for in-flight mirror writes and captures. It does not fence: the next `materialize()` on the same root takes ownership, and the older engine then throws `SyncFencedError` on its next capture.
+
+## Remote session hosting
+
+The remote session adapter (README, [Remote session](../README.md#remote-session)) runs the engine where no database credentials exist. The host that holds them owns the rules below.
+
+- **Authenticate the peer and choose the session before routing any frame.** The handler runs whatever session it was given, so the actor is decided by how you open that session, not by anything in the frame. Open it from the peer's authenticated identity, never from a default or shared session.
+- **One handler per session, never shared between peers.** The 64-slot cap, the slot TTL, and `dispose()` all belong to one handler. A handler shared between peers lets one peer exhaust another's upload slots or tear down its uploads.
+- **Call `dispose()` when the peer disconnects.** Otherwise its open upload slots stay on the server until their TTL, which is two hours by default.
+- **Cap frame size at the transport.** `maxBodyBytes` is checked after the whole frame has been read into memory. Cap the frame at the socket or HTTP layer, below that limit, so a peer cannot make the host buffer an arbitrarily large message.
+- **The handler does not rate-limit.** A peer can send requests as fast as the transport carries them. Apply per-peer rate and concurrency limits in the host, before `handle`.
+- **The grant resolver still runs on the server for every operation.** The adapter decides no grants of its own. Each operation runs against the session you opened, so [revocation and the 30-second bound](#revocation-and-the-30-second-bound) apply to remote operations exactly as they do locally.
 
 ## Error taxonomy and recovery
 
 Every exported error maps to one recovery. Switch on the class, never on the message.
 
-| Error                         | Meaning                                                              | Host recovery                                                                           |
-| ----------------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `PermissionDeniedError`       | Live grant denied the operation                                      | Surface to the user; do not retry                                                       |
-| `GrantResolverError`          | Resolver threw, timed out, or returned garbage — failed CLOSED       | Alert; this is your authz path failing, not a filesystem fault                          |
-| `PreconditionFailedError`     | `ifSha` did not match the current head                               | Re-read and re-apply, or report a conflict to the caller                                |
-| `EditMatchError`              | `edit()` matched zero or several times                               | Feed the match count back to the agent; do not fall back to `write`                     |
-| `InvalidPathError`            | Path rejected, or a tree-coherence collision                         | Fix the path; nothing "repairs" it. Delete the colliding entry first                    |
-| `InvalidCommitTimestampError` | Commit timestamp is not canonical ISO-8601 UTC millisecond precision | Fix the injected clock; the §4.2 preimage is pinned forever and accepts no other format |
-| `InvalidMountKeyError`        | Mount key outside the §4.4 charset                                   | Fix the mount table; keys are embedded in refs and mirror paths                         |
-| `NotFoundError`               | Path, commit, or mount not reachable from this session               | Treat as absent; it is also the safe answer for "exists elsewhere"                      |
-| `BranchSettledError`          | The session's branch is merged, abandoned, or conflicted             | Open a new session — the message says so; never a dead end                              |
-| `MergePendingApprovalError`   | A staged branch needs a `direct` approver                            | Route to approval; re-run `merge({ approver })`                                         |
-| `RefConflictError`            | CAS ref update lost its races                                        | Retry the operation; persistent means write contention to fix                           |
-| `SchemaDriftError`            | Deployed `tuddo_*` schema differs from the pinned DDL                | Stop the rollout. Do not hand-patch tables                                              |
-| `StorageError`                | Object store failed or returned inconsistent bytes                   | Retry, then alert; `verify()` will show the blast radius                                |
-| `InvariantError`              | The package caught itself violating its own model                    | File a bug with the context object; do not retry                                        |
-| `SyncTargetError` (internal)  | A target op failed — probe, scan, stamp, read                        | Re-materialize the workspace or replace the target                                      |
+| Error                         | Meaning                                                                                        | Host recovery                                                                           |
+| ----------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `PermissionDeniedError`       | Live grant denied the operation                                                                | Surface to the user; do not retry                                                       |
+| `GrantResolverError`          | Resolver threw, timed out, or returned garbage — failed CLOSED                                 | Alert; this is your authz path failing, not a filesystem fault                          |
+| `PreconditionFailedError`     | `ifSha` did not match the current head                                                         | Re-read and re-apply, or report a conflict to the caller                                |
+| `EditMatchError`              | `edit()` matched zero or several times                                                         | Feed the match count back to the agent; do not fall back to `write`                     |
+| `InvalidPathError`            | Path rejected, or a tree-coherence collision                                                   | Fix the path; nothing "repairs" it. Delete the colliding entry first                    |
+| `InvalidCommitTimestampError` | Commit timestamp is not canonical ISO-8601 UTC millisecond precision                           | Fix the injected clock; the §4.2 preimage is pinned forever and accepts no other format |
+| `InvalidMountKeyError`        | Mount key outside the §4.4 charset                                                             | Fix the mount table; keys are embedded in refs and mirror paths                         |
+| `NotFoundError`               | Path, commit, or mount not reachable from this session                                         | Treat as absent; it is also the safe answer for "exists elsewhere"                      |
+| `BranchSettledError`          | The session's branch is merged, abandoned, or conflicted                                       | Open a new session — the message says so; never a dead end                              |
+| `MergePendingApprovalError`   | A staged branch needs a `direct` approver                                                      | Route to approval; re-run `merge({ approver })`                                         |
+| `RefConflictError`            | CAS ref update lost its races                                                                  | Retry the operation; persistent means write contention to fix                           |
+| `SchemaDriftError`            | Deployed `tuddo_*` schema differs from the pinned DDL                                          | Stop the rollout. Do not hand-patch tables                                              |
+| `StorageError`                | Object store failed or returned inconsistent bytes                                             | Retry, then alert; `verify()` will show the blast radius                                |
+| `InvariantError`              | The package caught itself violating its own model                                              | File a bug with the context object; do not retry                                        |
+| `SyncTargetError` (internal)  | A target op failed — probe, scan, read, or verify                                              | Re-materialize the workspace or replace the target                                      |
+| `SyncFencedError`             | Another engine took over this workspace (its `materialize()` wrote a new owner id)             | Stop this engine; do not resume it alongside the new one                                |
+| `SyncLimitError`              | A workspace scan found more files than `limits.maxFiles`; nothing from that scan was committed | Raise the limit deliberately or narrow the mounts; never retry unchanged                |
+| `SyncCaptureError`            | `reconcile()` could not commit or upload some changed paths; the others were committed         | Read `.paths` and `.cause`, fix the cause, then call `reconcile()` again                |
+| `SyncSessionUnavailableError` | The store could not be reached or sent a malformed reply; nothing was decided about a path     | Retry the cycle once the connection is back; the engine keeps its state                 |
 
 Merge conflicts are **not** exceptions: `merge()` returns `{ status: 'conflicts', conflicts }` as data, and resolving them is host UX (§15.2).
 
