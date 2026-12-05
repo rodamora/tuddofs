@@ -9,7 +9,15 @@
  * Tier 1, which would be an additive change.
  */
 export { buildCurlGetConfig, createSyncEngine } from './engine.js'
-export type { CurlGetConfigEntry, LargeBlobOptions, SyncEngine, SyncEngineEvents, SyncEngineOptions } from './engine.js'
+export type {
+  CurlGetConfigEntry,
+  LargeBlobOptions,
+  SkipReason,
+  SyncEngine,
+  SyncEngineEvents,
+  SyncEngineOptions,
+  SyncLimits,
+} from './engine.js'
 export { createLocalDirectoryTarget } from './local.js'
 export type { LocalDirectoryTarget, LocalDirectoryTargetOptions } from './local.js'
 export { createSshTarget } from './ssh.js'
@@ -31,27 +39,38 @@ export {
   GUARD_EXIT,
 } from './ssh-shell.js'
 export type { RemoteBatchPathScriptInput, RemotePathScriptInput, SshConnectionOptions } from './ssh-shell.js'
-export { SyncTargetError } from './errors.js'
+export {
+  SyncCaptureError,
+  SyncFencedError,
+  SyncLimitError,
+  SyncSessionUnavailableError,
+  SyncTargetError,
+} from './errors.js'
+export type { SyncMount, SyncSession } from './session.js'
 export type { ExecOptions, ExecResult, SyncTarget } from './target.js'
 export {
+  chmodExecCommand,
   chmodReadOnlyCommand,
   chmodWritableCommand,
+  hashCommand,
   hydrationManifestCommand,
+  ignoreMatcher,
+  listCommand,
   mirrorDirName,
   mountKeyForMirrorDir,
+  parseListOutput,
   parseScanRecords,
-  parseSizeRecords,
+  pathListInput,
   probeCommand,
   quoteShellArg,
   resolveUnderRoot,
-  scanCommand,
-  sizeCommand,
   stampCommand,
   uploadCommand,
+  DEFAULT_IGNORE,
   HYDRATION_MARKER_FILENAME,
-  SCAN_LIST_FILENAME,
+  OWNER_FILENAME,
   STAMP_FILENAME,
   STATE_DIRNAME,
 } from './paths.js'
-export type { ScanCommandInput, ScanRecord, SizeRecord, UploadCommandInput } from './paths.js'
+export type { ListCommandInput, ListRecord, ListResult, ScanRecord, UploadCommandInput } from './paths.js'
 export { CaptureSlot } from './slot.js'

@@ -75,8 +75,8 @@ const engine = createSyncEngine({
   target,
   root: workspace,
   events: {
-    onCapture: entries => console.log(`  [capture] ${entries?.length ?? 0} paths`),
-    onCaptureFailed: (err: Error) => console.error('  [capture-failed]', err.message),
+    onCapture: event => console.log(`  [capture] ${event.paths.length} paths`),
+    onCaptureFailed: event => console.error('  [capture-failed]', event.error.message),
   },
 })
 
@@ -112,6 +112,7 @@ await showTree(agentCwd)
 console.log('\nReconciling disk → governed store ...')
 await engine.reconcile()
 await engine.settle()
+await engine.close()
 
 // ── verify: files are now in the content-addressed store ───────────────
 

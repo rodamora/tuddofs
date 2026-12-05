@@ -180,10 +180,9 @@ test('capture fetches changed files in one size-steered batch and keeps the stam
 
   assert.equal(probe.batchReads.length, 1)
   assert.equal(probe.perFileReads.length, 0)
-  assert.equal(probe.execs.length, 3)
-  assert.match(probe.execs[0] ?? '', /sha256sum --zero/)
-  assert.match(probe.execs[1] ?? '', /stat --printf/)
-  assert.match(probe.execs[2] ?? '', /touch -d/)
+  assert.equal(probe.execs.length, 2)
+  assert.match(probe.execs[0] ?? '', /find .* -printf/)
+  assert.match(probe.execs[1] ?? '', /sha256sum --zero/)
   assert.equal(probe.batchReads[0]?.timeoutMs, 12_345)
   assert.deepEqual(
     new Set(probe.batchReads[0]?.paths),

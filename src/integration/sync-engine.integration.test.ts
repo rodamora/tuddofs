@@ -6,71 +6,12 @@
  * so its acceptance suite is written once and run against every target. This
  * file is the local half — zero infrastructure, per §11 S1.
  */
-import { chmod, lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import posix from 'node:path/posix'
 
-import { createLocalDirectoryTarget, type SyncTarget } from '../internal.js'
-import { controlledTarget, runKillMatrix, type KillMatrixWorkspace, type WorkspaceDisk } from './sync-kill-matrix.js'
-
-/** `node:fs` is the out-of-band hand that shell tools and host processes would be. */
-const localDisk: WorkspaceDisk = {
-  async readText(path) {
-    return readFile(path, 'utf8')
-  },
-  async writeText(path, content) {
-    await writeFile(path, content)
-  },
-  async stat(path) {
-    // lstat, never stat: a planted symlink must be observable as itself.
-    const stats = await lstat(path).catch(() => undefined)
-    return stats === undefined ? undefined : { mtimeMs: stats.mtimeMs, mode: stats.mode }
-  },
-  async symlink(existingPath, linkPath) {
-    await symlink(existingPath, linkPath)
-  },
-  async chmod(path, mode) {
-    await chmod(path, mode)
-  },
-}
-
-/**
- * A local target that can be taken away. The kill is simulated because a local
- * directory has no daemon to kill — the SSH harness kills a real one, which is
- * exactly why the same matrix runs there too.
- */
-function killable(target: SyncTarget): { target: SyncTarget; kill: () => void; revive: () => void } {
-  let killed = false
-  const alive = (): void => {
-    if (killed) throw new Error('target killed')
-  }
-  return {
-    kill: () => {
-      killed = true
-    },
-    revive: () => {
-      killed = false
-    },
-    target: {
-      async exec(cmd, opts) {
-        alive()
-        return target.exec(cmd, opts)
-      },
-      async readFile(path) {
-        alive()
-        return target.readFile(path)
-      },
-      async writeFile(path, bytes) {
-        alive()
-        return target.writeFile(path, bytes)
-      },
-      async mkdir(path) {
-        alive()
-        return target.mkdir(path)
-      },
-    },
-  }
-}
+import { createLocalDirectoryTarget } from '../internal.js'
+import { controlledTarget, killable, localDisk, runKillMatrix, type KillMatrixWorkspace } from './sync-kill-matrix.js'
 
 runKillMatrix({
   name: 'local',
