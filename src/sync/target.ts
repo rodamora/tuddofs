@@ -1,10 +1,10 @@
 /**
  * The universal sync seam defined by architecture §7.1.
  *
- * The per-file and optional batch verbs, with no provider SDK, ever. Every
- * runtime the engine can drive — a local directory (§7.1.1), SSH (§7.1.2), a
- * sandbox provider (§7.1.3) — is this interface and nothing more. The engine
- * imports this module; it never imports a target implementation.
+ * The per-file, optional batch, and optional watch verbs, with no provider SDK,
+ * ever. Every runtime the engine can drive — a local directory (§7.1.1), SSH
+ * (§7.1.2), a sandbox provider (§7.1.3) — is this interface and nothing more.
+ * The engine imports this module; it never imports a target implementation.
  */
 
 /** Per-call exec controls; every target enforces a bounded runtime. */
@@ -28,10 +28,10 @@ export interface ExecResult {
 /**
  * The verbs the sync engine may require of any runtime (§7.1).
  *
- * Batch verbs are optional so targets without meaningful round trips, such as
- * the local-directory target, can use the engine's per-file fallback. The
- * target seam intentionally does not name a wire format; serialization remains
- * a target implementation detail.
+ * Batch verbs and `watch` are optional so targets without meaningful round
+ * trips, such as the local-directory target, can use the engine's per-file
+ * fallback. The target seam intentionally does not name a wire format;
+ * serialization remains a target implementation detail.
  */
 export interface SyncTarget {
   exec(cmd: string, opts?: ExecOptions): Promise<ExecResult>
@@ -63,4 +63,12 @@ export interface SyncTarget {
    * back to per-file reads when this optional verb is absent.
    */
   readFiles?(paths: readonly string[], options?: { timeoutMs?: number }): Promise<ReadonlyMap<string, Buffer>>
+
+  /**
+   * Optional. Call `onChange` with the root-relative path of anything that
+   * changed under the workspace root (or null when the platform did not name
+   * it). Best effort: missed events are legal, the scan stays authoritative.
+   * Returns an idempotent stop function.
+   */
+  watch?(onChange: (relativePath: string | null) => void): () => void
 }
