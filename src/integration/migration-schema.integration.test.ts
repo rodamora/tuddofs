@@ -96,3 +96,23 @@ test('default migration stays on public when the pool search_path points elsewhe
     await pool.end()
   }
 })
+
+test('a connection returned to a shared host pool keeps the host search_path', async () => {
+  // One connection, so the host's next query is guaranteed to reuse the one tuddofs just released.
+  const pool = new Pool({ connectionString, max: 1 })
+  try {
+    const before = (await pool.query<{ search_path: string }>('SHOW search_path')).rows[0]?.search_path
+    const fs = createTuddoFs({ pool, schema, grants })
+    await fs.migrate()
+    await fs.fork({
+      tenant: 'schema-path-tenant',
+      mount: 'project:schema-path-shared',
+      sessionId: 'schema-path-shared',
+      authorUser: 'schema-path-user',
+    })
+    const afterwards = (await pool.query<{ search_path: string }>('SHOW search_path')).rows[0]?.search_path
+    assert.equal(afterwards, before)
+  } finally {
+    await pool.end()
+  }
+})

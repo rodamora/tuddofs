@@ -66,7 +66,11 @@ export function createTuddoFsSchemaPool(pool: TuddoFsPool, schema: string): Tudd
         release(error?: Error) {
           if (released) return
           released = true
-          client.release(error)
+          // A broken client is discarded. A healthy one goes back with the host's search_path: a pg client runs its
+          // queries in order, so the queued RESET runs before the next borrower's first query.
+          if (error) return client.release(error)
+          void client.query('RESET search_path').catch(() => undefined)
+          client.release()
         },
       }
     },
