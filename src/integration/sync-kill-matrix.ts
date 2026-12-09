@@ -1003,9 +1003,12 @@ export function runKillMatrix(harness: KillMatrixHarness): void {
     await engine.exec("printf v2 > 'project%3Adocs/a.md'")
     await engine.settle()
 
-    assert.equal(failures.length, 1)
-    assert.equal(failures[0]?.mountKey, 'project:docs')
-    assert.ok(failures[0]?.error instanceof PermissionDeniedError)
+    // Every failed cycle is reported, and a trigger landing mid-capture runs one more cycle, so the count is timing.
+    assert.ok(failures.length >= 1)
+    for (const failure of failures) {
+      assert.equal(failure.mountKey, 'project:docs')
+      assert.ok(failure.error instanceof PermissionDeniedError)
+    }
     assert.equal(await session.mount('project:docs').read('/a.md'), 'v1')
   })
 
