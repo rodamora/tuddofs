@@ -123,11 +123,10 @@ class MinioStore implements BlobStore {
 }
 
 before(async () => {
-  container = await new GenericContainer('minio/minio:RELEASE.2024-12-18T13-15-44Z')
-    .withEnvironment({ MINIO_ROOT_USER: accessKey, MINIO_ROOT_PASSWORD: secretKey })
-    .withCommand(['server', '/data'])
+  container = await new GenericContainer('rustfs/rustfs:1.0.7')
+    .withEnvironment({ RUSTFS_ACCESS_KEY: accessKey, RUSTFS_SECRET_KEY: secretKey })
     .withExposedPorts(9000)
-    .withWaitStrategy(Wait.forHttp('/minio/health/live', 9000).forStatusCode(200))
+    .withWaitStrategy(Wait.forHttp('/health', 9000).forStatusCode(200))
     .start()
   const host = container.getHost()
   const port = container.getMappedPort(9000)
@@ -202,7 +201,13 @@ async function openEngine(
       : target,
     root,
     largeBlobs: { transport: 'presigned', thresholdBytes, ttlSeconds: 3_600, uploadTimeoutMs: longExecMs },
-    events: { onCaptureFailed: event => failures.push(event.error) },
+    // A whole-cycle failure arrives on onCaptureFailed; a file the store refused arrives on onSkipped as `error`.
+    events: {
+      onCaptureFailed: event => failures.push(event.error),
+      onSkipped: event => {
+        if (event.error) failures.push(event.error)
+      },
+    },
   })
   await engine.materialize()
   return { engine, root, failures }

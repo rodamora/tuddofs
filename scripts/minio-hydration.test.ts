@@ -96,13 +96,12 @@ class HydrationStore implements BlobStore {
 
 before(async () => {
   network = await new Network().start()
-  minioContainer = await new GenericContainer('minio/minio:RELEASE.2024-12-18T13-15-44Z')
-    .withEnvironment({ MINIO_ROOT_USER: accessKey, MINIO_ROOT_PASSWORD: secretKey })
-    .withCommand(['server', '/data'])
+  minioContainer = await new GenericContainer('rustfs/rustfs:1.0.7')
+    .withEnvironment({ RUSTFS_ACCESS_KEY: accessKey, RUSTFS_SECRET_KEY: secretKey })
     .withNetwork(network)
     .withNetworkAliases('minio')
     .withExposedPorts(9000)
-    .withWaitStrategy(Wait.forHttp('/minio/health/live', 9000).forStatusCode(200))
+    .withWaitStrategy(Wait.forHttp('/health', 9000).forStatusCode(200))
     .start()
   const host = minioContainer.getHost()
   const port = minioContainer.getMappedPort(9000)
