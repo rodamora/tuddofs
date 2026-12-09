@@ -6,7 +6,7 @@
 
 The kernel and session layers are implemented and covered by unit and PostgreSQL integration tests. This release includes governed mounts, branch and commit history, merge and merge resolution, restore, tags, pinning, garbage collection, verification, and object-storage streaming.
 
-A sync engine that materializes governed mounts into a real directory, plus a local-directory target and an SSH target for it, are implemented and exercised by the kill-matrix acceptance suite — the same suite, run against both targets. They are published through the explicit `tuddofs/internal` subpath rather than the main entry point, because the main entry point is a deliberately fixed Tier-1 surface; see [Sync engine](#sync-engine).
+A sync engine that materializes governed mounts into a real directory, plus a local-directory target and an SSH target for it, are implemented and exercised by the kill-matrix acceptance suite — the same suite, run against both targets. A remote session adapter lets the engine run where no database credentials exist; see [Remote session](#remote-session). They are published through the explicit `tuddofs/internal` subpath rather than the main entry point, because the main entry point is a deliberately fixed Tier-1 surface; see [Sync engine](#sync-engine).
 
 The following are intentionally not promised features of this release:
 
@@ -210,7 +210,7 @@ const engine = createSyncEngine({
   events: {
     onCapture: event => console.log('committed', event.commitSha, event.paths),
     onCaptureFailed: event => console.error('capture attempt', event.attempt, event.error),
-    onReadOnlySkipped: event => console.warn('read-only mount changed', event.mountKey, event.paths),
+    onSkipped: event => console.warn('file not captured', event.mountKey, event.reason, event.paths),
   },
 })
 
@@ -218,15 +218,36 @@ await engine.materialize() // write the branch view into the workspace
 await engine.write('project:notes', '/today.md', 'Ship safely.\n') // commits, then mirrors
 await engine.exec('grep -r TODO .') // runs a real shell, then captures what it changed
 await engine.reconcile() // authoritative end-of-turn scan, including deletions
+await engine.close() // stop the watcher and wait for in-flight work
 ```
 
-The kernel stays the source of truth. A file tool commits before it touches the workspace, so a workspace that dies loses nothing already committed. Shell steps are captured asynchronously, one scan in flight at a time; the scan reports paths and mtimes, but every transfer decision is made on a server-side sha, and every captured path is re-validated against its mount's mirror directory. A scan that fails is reported through `onCaptureFailed`, never as "no changes". Deletions are applied only by `reconcile()`. Virtual mounts are never mirrored or captured.
+The kernel stays the source of truth. A file tool commits before it touches the workspace, so a workspace that dies loses nothing already committed. Shell steps are captured asynchronously, one scan in flight at a time; the scan is a single listing of the mirrors, and every transfer decision is made on a server-side sha, with every captured path re-validated against its mount's mirror directory. A scan that fails is reported through `onCaptureFailed`, never as "no changes". Deletions are applied only by `reconcile()`. Virtual mounts are never mirrored or captured.
 
 Event handlers are host code and are treated as such: a handler that throws is caught, reported through the optional `logger` (falling back to `console.error`), and never aborts a capture or takes the process down. `createSyncEngine` accepts the same `logger` shape as `createTuddoFs`.
 
 A tool write is protected from a mirror write that silently fails, but only until the next scan confirms the file on disk. That window is deliberate: once a scan has seen the committed bytes in the workspace, content matching the previous version is treated as a real change — a checkout, a formatter, an undo — and captured, not overwritten. The same protection is rebuilt from commit history when an engine re-attaches to an existing workspace, so a process that dies between a commit and its mirror write does not lose the write on the next `reconcile()`.
 
-A target is the four-verb `SyncTarget` seam — `exec`, `readFile`, `writeFile`, `mkdir` — and the engine imports no target implementation and no provider SDK. Targets must provide GNU coreutils; `materialize()` probes for them and fails immediately if they are missing. Two targets ship: the local directory and SSH.
+Capture reads one listing per cycle: `find` prints type, size, times, inode, mode, and path for every file in the mirrors, and `sha256sum` hashes only files whose stat fingerprint (size, mtime, ctime, inode) is not trusted. A fingerprint is trusted only when the file's ctime is more than a second older than the target's clock at listing time, so a write that lands in the same timestamp tick is always re-hashed. A clean cycle is one target exec; a cycle with changes is two. Changed files are committed in chunks of at most 32 MiB. A rejected chunk is retried one file at a time, so one bad file cannot block the rest.
+
+A file the engine does not capture is reported through `onSkipped` with one of eight reasons: `read-only` (a changed file on a read-only mount, restored from the branch), `symlink` (never followed), `too-large` (over `limits.maxFileBytes`), `in-flux` (its bytes changed between the hash and the read, deferred), `unreadable` (vanished or unreadable), `invalid-path`, `error` (the commit for that file was rejected), and `mass-delete` (a delete withheld by the guard described below). Each `(path, reason)` pair is reported once until a full scan sees it clear.
+
+A cycle that defers a file or fails is retried by the capture slot with exponential backoff: 500 ms doubling to a 30 s ceiling, six attempts. Pass `retry` to change those numbers, or `false` to disable retries; failed cycles still surface through `onCaptureFailed`.
+
+`ignore` takes basename globs (`*` and `?`) and defaults to `.git`, `node_modules`, `__pycache__`, and `.venv`. Ignored paths are neither captured nor deleted by `reconcile()`. `limits.maxFiles` (default 200,000) fails a scan that finds more files with `SyncLimitError` before any byte moves. `limits.maxFileBytes` defaults to unbounded with presigned transport and to 512 MiB with relay.
+
+The mass-delete guard protects against a workspace that looks empty for reasons other than deliberate deletes: a volume mounted over the workspace, a restore that stopped halfway, or a folder that was moved. A full scan (`reconcile()`) that would delete at least `minFiles` paths (default 10) and more than `fraction` (default 0.5) of the mount's tracked, non-ignored paths still commits that mount's writes, but withholds every delete. Withheld paths keep their index entries and are reported through `onSkipped` with reason `mass-delete`. `reconcile({ allowMassDelete: true })` lifts the guard for one cycle, and `limits.massDelete: false` disables it.
+
+The engine also keeps a stat index in the workspace state directory (`.tuddofs/index`). It is written at the end of a `reconcile()` when its fingerprints changed. A warm re-acquire reads it in the same exec as the workspace state probe, so a restarted engine hashes nothing in an unchanged workspace. The index is a cache. A row is applied only when its sha equals the branch head's for that path. A malformed index is ignored, so every file is hashed once. The index never replaces the listing: the next scan still decides what changed.
+
+`watch: true` (or `{ debounceMs }`, 500 ms by default) captures on file change instead of waiting for an `exec`. It needs a target with the `watch` verb, which the local directory target has. A watch event only triggers a scan, so the scan stays authoritative. It is off by default.
+
+`cacheDir` is an absolute target path where hydrated contents are kept by sha256, so a re-hydration copies bytes locally instead of downloading them again. Every entry is verified by hash before use, and the cache must not overlap the workspace root. **The cache holds a copy of the content of every hydrated mount.** Keep it unreadable to agent processes and never share it between tenants.
+
+File mode carries one bit: the owner-execute bit round-trips. A file with it set is captured as `0o755` and restored as `0o755` on hydration and restage; every other file is `0o644`. The kernel's capture writes accept exactly those two modes.
+
+Each engine writes an owner id into the workspace at `materialize()`. When a newer engine takes the same root, the older one throws `SyncFencedError` on its next capture and refuses further calls. Fencing covers one workspace root; engines on different roots are not coordinated. `close()` does not fence.
+
+A target is the `SyncTarget` seam — `exec`, `readFile`, `writeFile`, and `mkdir`, plus an optional `watch` verb — and the engine imports no target implementation and no provider SDK. Targets must provide GNU coreutils: `sha256sum`, `find`, `xargs`, `date`, and `touch` are always required, `curl` joins them under the presigned transport, and `cp` under `cacheDir`. `materialize()` probes for them and fails immediately if they are missing. Two targets ship: the local directory and SSH.
 
 **Both targets confine the filesystem, not the host.** `readFile`, `writeFile`, and `mkdir` refuse any path outside the workspace root and never follow a symlink out of it, so a governed mount cannot be used to read or overwrite files elsewhere on the machine. `exec` has no such protection: it runs a real shell as the target's user, with that user's environment, filesystem, and network. Anything that user can do, a command run through the target can do. For the local target that user is your own host process; run untrusted code in a sandbox and give it its own target.
 
@@ -259,6 +280,52 @@ Every interpolated value — path, filename, command — is single-quoted for th
 
 There is no connection pooling: one ssh invocation per verb, and one per 32 MiB batch for bulk transfers — hydrate, restage, and capture fetch ride tar-based batch verbs rather than a round trip per file. A host that wants multiplexing passes it through as ordinary ssh configuration, for example `sshOptions: ['ControlMaster=auto', 'ControlPath=/tmp/tuddofs-%C', 'ControlPersist=60']`.
 
+### Remote session
+
+The engine needs a session: mounts, diffs, and the per-mount verbs. Where the engine runs without database credentials — a sandbox, a worker, a machine you do not want holding the pool — `createRemoteSession` carries those calls over a channel you supply, and the real session stays on a host that has the credentials. The host opens that session for an actor it has authenticated, so grants are evaluated there. tuddofs ships no network code: the host moves frames over whatever it already uses, a WebSocket message or an HTTP body. Large files do not cross the adapter; capture bytes travel target-to-object-storage through presigned URLs, as in [Large-blob transport](#large-blob-transport).
+
+```ts
+import {
+  createLocalDirectoryTarget,
+  createRemoteSession,
+  createRemoteSessionHandler,
+  createSyncEngine,
+  decodeRemoteRequest,
+  decodeRemoteResponse,
+  encodeRemoteFrame,
+  type RemoteCall,
+} from 'tuddofs/internal'
+import type { SessionFileSystem } from 'tuddofs'
+
+// Server: the host that holds the database credentials.
+declare const session: SessionFileSystem // opened for the authenticated actor
+const handler = createRemoteSessionHandler(session, { maxBodyBytes: 16 * 1024 * 1024 })
+
+async function handle(frame: Buffer): Promise<Buffer> {
+  return encodeRemoteFrame(await handler.handle(decodeRemoteRequest(frame)))
+}
+
+// Engine side: no database credentials, only the transport.
+declare const send: (frame: Buffer) => Promise<Buffer>
+const call: RemoteCall = async request => decodeRemoteResponse(await send(encodeRemoteFrame(request)))
+
+const root = '/tmp/agent-workspace'
+const engine = createSyncEngine({
+  session: createRemoteSession(call),
+  target: createLocalDirectoryTarget({ root }),
+  root,
+})
+await engine.materialize()
+```
+
+The handler validates every request before it reaches the session. The operation must be one of a fixed list, and each operation accepts only its own arguments. A body is required for `write` and `capture` and refused everywhere else, and it may not exceed `maxBodyBytes` (64 MiB by default). Capture write lengths must account for the whole body, so no byte is unclaimed. Upload slots are held on the server under opaque ids: at most 64 are open at once per session, and a `captureUpload.begin` beyond that is rejected until one is promoted, discarded, or expires. Each slot expires when `slotTtlMs` (two hours by default) passes without a promote or discard. `dispose()` discards every open slot and refuses later requests; call it when the peer disconnects. A malformed frame never reaches `handle`: `decodeRemoteRequest` throws `InvariantError`, and the host decides what to send back.
+
+The peer never names an actor, tenant, or session. Those are fixed when the host opens the session. The peer can name a mount key, paths, and content, and the grant check runs on the server for each of them.
+
+Errors cross the wire by class. A `TuddoFsError` is revived on the engine side as the same subclass, with the same message, context, and fields, so `instanceof` checks behave as they would locally. Any other error is replaced by a generic `InvariantError` that says only that the operation failed; the original goes to the handler's `logger` (falling back to `console.error`) and never leaves the host.
+
+A transport failure does not reach the engine as the transport's error. A rejected `call`, or a response that does not decode into the expected shape, surfaces as `SyncSessionUnavailableError`. The capture cycle treats that as mount-wide and ends; the capture slot's retry runs the cycle again, so an unreachable host costs a backoff, not a partial commit.
+
 ### Large-blob transport
 
 By default every byte moves through the server: changed files are pulled back over the seam — per-file reads, or batched tar reads on targets that implement them — and hydration pushes blob bytes down the same channel. Set `largeBlobs.transport` to `'presigned'` and the flag governs both directions. In capture, files at or above `largeBlobs.thresholdBytes` (8 MiB by default) go straight from the target to object storage, over a presigned PUT run by `curl` inside the target — the server only ever holds the sha. In hydration, object-backed files flow store → target over parallel presigned GETs in one `curl` exec; the server ships only URLs and inline blobs:
@@ -281,7 +348,7 @@ await engine.materialize()
 await engine.exec('curl -sSL https://example.invalid/dataset.tar > dataset.tar')
 ```
 
-The claimed sha is bound to the bytes that actually landed, never trusted: a store that enforces `x-amz-checksum-sha256` refuses any other body at the PUT, and a store that cannot enforce it receives the upload at a quarantine key that is re-hashed server-side before a server-side copy places it in the CAS. Existence and size are not verification. The commit takes its length from the store, so a target cannot lie about size either, and a sha already in the CAS skips the transfer entirely. `materialize()` extends its probe to `stat` and `curl` when this transport is selected.
+The claimed sha is bound to the bytes that actually landed, never trusted: a store that enforces `x-amz-checksum-sha256` refuses any other body at the PUT, and a store that cannot enforce it receives the upload at a quarantine key that is re-hashed server-side before a server-side copy places it in the CAS. Existence and size are not verification. The commit takes its length from the store, so a target cannot lie about size either, and a sha already in the CAS skips the transfer entirely. `materialize()` extends its probe to `curl` when this transport is selected.
 
 Which transport to use is the host's call and cannot be detected from here: SigV4 presigned URLs embed the endpoint host, so target-direct transfer — upload and download alike — requires the blob endpoint to be reachable from the _target's_ network. A LAN-only MinIO behind a remote sandbox is exactly the case `'relay'` exists for. A `'presigned'` engine whose store cannot presign fails loudly — capture at the upload, hydration at acquire — rather than quietly relaying gigabytes the host did not ask to pay for.
 

@@ -147,12 +147,12 @@ Relay mode differs only in step 4: all files ride the tar path.
 - §7.1: two optional seam verbs + `requiredBinaries`; note that batch verbs are implementation-free and tar is the SSH target's detail.
 - §7.3 phase 1: hydration via batch writes and, under the declared transport, presigned GETs; verify sample unchanged.
 - §8: gains the download direction (§8.2 symmetry); one transport declaration governs both.
-- §12: new asserted rows, as exec **counts** at the seam (the warm re-acquire precedent): cold acquire = O(1) + ⌈bytes/32 MiB⌉ execs, never O(files); capture cycle = 3 + ⌈changed bytes/32 MiB⌉ execs (scan, size, fetch chunks, stamp) regardless of changed-file count.
+- §12: new asserted rows, as exec **counts** at the seam (the warm re-acquire precedent): cold acquire = O(1) + ⌈bytes/32 MiB⌉ execs, never O(files); capture cycle = 1 exec when clean, 2 when any fingerprint is untrusted (listing, hash), plus ⌈changed bytes/32 MiB⌉ fetch chunks, regardless of changed-file count.
 
 ## Acceptance criteria
 
 1. Cold acquire of a mount with 200 files over the SSH fixture completes in O(1)+chunks execs (asserted by exec count at the seam) and produces byte-identical mirrors and index state to the per-file path.
-2. A capture cycle with 50 changed small files (< 32 MiB total) over SSH performs ≤ 4 target execs (scan, size, one fetch chunk, stamp) and commits the same tree as the per-file path.
+2. A capture cycle with 50 changed small files (< 32 MiB total) over SSH performs ≤ 3 target execs (listing, hash, one fetch chunk) and commits the same tree as the per-file path.
 3. Hostile names — newline, single/double quote, `%`, non-ASCII, 300-char path — survive tar round trip and curl config quoting; golden-vector unit tests plus one SSH integration case.
 4. A symlink planted at a member path before `writeFiles` is replaced, not followed; a symlink swapped in before `readFiles` is refused; asserted on the SSH fixture.
 5. With `transport: 'presigned'` against MinIO + SSH fixture: object-backed files arrive via direct GETs (server relays zero object-backed bytes), inline blobs arrive via tar, verify sample passes, and an unreachable store fails `materialize()` with a `SyncTargetError`.

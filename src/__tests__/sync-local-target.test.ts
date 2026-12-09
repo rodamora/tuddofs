@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { after } from 'node:test'
@@ -118,4 +118,64 @@ test('the GNU coreutils probe and the capture chain run against a real directory
     .map(entry => entry.slice(66))
     .sort()
   assert.deepEqual(names, ['mnt/plain.md', 'mnt/weird name\nwith newline.md'])
+})
+
+/** Poll until `predicate` holds, failing the test at the bounded deadline. */
+async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('condition not met within the bounded wait')
+    await new Promise<void>(resolve => setTimeout(resolve, 20))
+  }
+}
+
+test('watch reports changes under the root, including a nested directory created after it started', async () => {
+  const root = await freshRoot()
+  const target = createLocalDirectoryTarget({ root })
+  const seen: (string | null)[] = []
+  const stop = target.watch!(path => seen.push(path))
+  try {
+    await writeFile(join(root, 'plain.txt'), 'x')
+    await waitUntil(() => seen.includes('plain.txt'))
+    await mkdir(join(root, 'created', 'later'), { recursive: true })
+    await writeFile(join(root, 'created', 'later', 'deep.txt'), 'y')
+    await waitUntil(() => seen.includes('created/later/deep.txt'))
+  } finally {
+    stop()
+  }
+})
+
+test('watch stop() is idempotent and silences the watcher', async () => {
+  const root = await freshRoot()
+  const target = createLocalDirectoryTarget({ root })
+  const seen: (string | null)[] = []
+  const stop = target.watch!(path => seen.push(path))
+  await writeFile(join(root, 'before.txt'), 'x')
+  await waitUntil(() => seen.length > 0)
+  stop()
+  assert.doesNotThrow(stop)
+  const count = seen.length
+  await writeFile(join(root, 'after.txt'), 'y')
+  await new Promise<void>(resolve => setTimeout(resolve, 300))
+  assert.equal(seen.length, count, 'no change reaches onChange after stop()')
+})
+
+test('a throwing onChange never escapes the watcher callback', async () => {
+  const root = await freshRoot()
+  const target = createLocalDirectoryTarget({ root })
+  let calls = 0
+  const stop = target.watch!(() => {
+    calls += 1
+    throw new Error('subscriber exploded')
+  })
+  try {
+    await writeFile(join(root, 'a.txt'), 'x')
+    await waitUntil(() => calls > 0)
+    const firstBurst = calls
+    await writeFile(join(root, 'b.txt'), 'y')
+    await waitUntil(() => calls > firstBurst)
+  } finally {
+    stop()
+  }
+  assert.ok(calls > 1)
 })

@@ -350,7 +350,8 @@ test('§12 [ssh] capture cycle exec count stays bounded at 50 changed files', as
     `§12 [ssh] capture cycle execs: ${measured} (${files} changed files, ${totalBytes} bytes, ${chunks} chunks; verbs ${JSON.stringify(probe.counts)})`,
   )
   assert.equal(captures, 1)
-  assert.equal(probe.counts.exec, 3)
-  assert.equal(measured, 3 + chunks)
-  assert.ok(measured <= 4, `capture cycle must stay at four execs, measured ${measured}`)
+  // Listing and hashing; the fetch rides one batch per chunk.
+  assert.equal(probe.counts.exec, 2)
+  assert.equal(measured, 2 + chunks)
+  assert.ok(measured <= 3, `capture cycle must stay at three round trips, measured ${measured}`)
 })

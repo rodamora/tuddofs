@@ -45,6 +45,7 @@ type FailureEvent = { mountKey?: string; attempt: number; error: Error }
 
 let failures: FailureEvent[] = []
 let captures: { mountKey: string; commitSha: string; paths: readonly string[] }[] = []
+let skips: { mountKey: string; paths: readonly string[]; reason: string; error?: Error }[] = []
 
 /**
  * An S3-shaped store with a real endpoint. `enforcing` selects the §8.2 arm:
@@ -177,6 +178,7 @@ beforeEach(async () => {
   grants['project:docs'] = 'direct'
   failures = []
   captures = []
+  skips = []
   storage.objects.clear()
   storage.enforcing = true
   storage.canPresign = true
@@ -261,9 +263,11 @@ async function setup(
     target,
     root,
     largeBlobs: { transport, thresholdBytes: THRESHOLD_BYTES, ttlSeconds: 600 },
+    retry: false,
     events: {
       onCapture: event => captures.push(event),
       onCaptureFailed: event => failures.push(event),
+      onSkipped: event => skips.push(event),
     },
   })
   await engine.materialize()
@@ -320,8 +324,11 @@ test('a lying target cannot poison the CAS: the enforcing store rejects the PUT'
   await engine.settle()
 
   assert.equal(captures.length, 0)
-  assert.equal(failures.length > 0, true)
-  assert.equal(failures[0]?.mountKey, 'project:docs')
+  assert.deepEqual(failures, [])
+  assert.deepEqual(
+    skips.map(({ mountKey, paths, reason }) => ({ mountKey, paths, reason })),
+    [{ mountKey: 'project:docs', paths: ['/big.bin'], reason: 'error' }],
+  )
   // The store refused the bytes, so no object exists under the claimed sha and
   // no commit references it.
   assert.equal(storage.rejectedPuts > 0, true)
@@ -339,7 +346,10 @@ test('a lying target cannot poison the CAS: the fallback quarantines and discard
   await engine.settle()
 
   assert.equal(captures.length, 0)
-  assert.equal(failures.length > 0, true)
+  assert.deepEqual(
+    skips.map(({ mountKey, paths, reason }) => ({ mountKey, paths, reason })),
+    [{ mountKey: 'project:docs', paths: ['/big.bin'], reason: 'error' }],
+  )
   // Existence and size are not verification (§8.2): the upload SUCCEEDED, and
   // the server-side re-hash is what caught it.
   assert.equal(storage.rejectedPuts, 0)
@@ -374,7 +384,7 @@ test('a store that cannot enforce checksums promotes honest bytes through quaran
   assert.deepEqual([...storage.objects.keys()], [`tuddo/${tenant}/${sha}`])
 })
 
-test('the threshold boundary decides readFile against the presigned path, in one commit', async () => {
+test('the threshold boundary decides readFile against the presigned path', async () => {
   const { session, engine, probe, root } = await setup('blobs-threshold')
 
   await engine.exec(
@@ -384,8 +394,11 @@ test('the threshold boundary decides readFile against the presigned path, in one
   await engine.settle()
 
   assert.deepEqual(failures, [])
-  assert.equal(captures.length, 1)
-  assert.deepEqual(captures[0]?.paths, ['/at.bin', '/over.bin', '/under.bin'])
+  // Inline bytes commit per chunk; the uploaded blobs commit once, in the finally.
+  assert.deepEqual(
+    captures.map(capture => capture.paths),
+    [['/under.bin'], ['/at.bin', '/over.bin']],
+  )
   // Below the threshold the bytes still come back through readFile; at and
   // above it they never touch server memory.
   assert.deepEqual(probe.readFiles, [join(root, 'project%3Adocs', 'under.bin')])
@@ -424,7 +437,11 @@ test('the presigned transport fails loudly instead of relaying behind the host',
   await engine.settle()
 
   assert.equal(captures.length, 0)
-  assert.equal(failures.length > 0, true)
+  assert.deepEqual(failures, [])
+  assert.deepEqual(
+    skips.map(({ mountKey, paths, reason }) => ({ mountKey, paths, reason })),
+    [{ mountKey: 'project:docs', paths: ['/big.bin'], reason: 'error' }],
+  )
   await assert.rejects(session.mount('project:docs').readBytes('/big.bin'))
 })
 
@@ -437,13 +454,17 @@ test('a non-enforcing store with no unverified presign is refused, not trusted',
   await engine.settle()
 
   assert.equal(captures.length, 0)
-  assert.equal(failures[0]?.error instanceof StorageError, true)
+  assert.equal(skips[0]?.reason, 'error')
+  assert.equal(skips[0]?.error instanceof StorageError, true)
 })
 
 test('acquire probes the binaries the direct-upload path needs', async () => {
   const { probe } = await setup('blobs-probe')
 
-  assert.equal(probe.execs[0], 'sha256sum --version && find --version && stat --version && curl --version')
+  assert.equal(
+    probe.execs[0],
+    'sha256sum --version && find --version && xargs --version && date --version && touch --version && curl --version',
+  )
 })
 
 test('a sha already in the CAS skips the upload entirely', async () => {

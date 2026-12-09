@@ -283,3 +283,95 @@ test('virtual glob walks nested handler directories', async () => {
     ['/nested/alice.md'],
   )
 })
+
+async function openCaptureDocs(sessionId: string) {
+  const fs = createTuddoFs({
+    pool,
+    grants: { resolve: async () => ({ read: true, write: 'direct' }) },
+  })
+  const session = await fs.open({
+    actor,
+    sessionId,
+    mounts: [{ key: 'project:docs' }],
+  })
+  return session.mount('project:docs')
+}
+
+test('capture writes a file mode that glob reports', async () => {
+  const docs = await openCaptureDocs('session-capture-mode-new')
+
+  const captured = await docs.capture({
+    writes: [{ path: '/run.sh', bytes: Buffer.from('#!/bin/sh\n'), mode: 0o755 }],
+    deletes: [],
+  })
+
+  assert.equal(captured.created, true)
+  assert.deepEqual(captured.changedPaths, ['/run.sh'])
+  assert.deepEqual(
+    (await docs.glob('/**')).map(entry => [entry.path, entry.mode]),
+    [['/run.sh', 0o755]],
+  )
+})
+
+test('capture of identical bytes with a different mode is a new commit that changes the path', async () => {
+  const docs = await openCaptureDocs('session-capture-mode-change')
+  const first = await docs.capture({
+    writes: [{ path: '/run.sh', bytes: Buffer.from('#!/bin/sh\n'), mode: 0o755 }],
+    deletes: [],
+  })
+
+  const second = await docs.capture({
+    writes: [{ path: '/run.sh', bytes: Buffer.from('#!/bin/sh\n'), mode: 0o644 }],
+    deletes: [],
+  })
+
+  assert.equal(second.created, true)
+  assert.notEqual(second.commitSha, first.commitSha)
+  assert.deepEqual(second.changedPaths, ['/run.sh'])
+  assert.deepEqual(
+    (await docs.glob('/**')).map(entry => [entry.path, entry.mode]),
+    [['/run.sh', 0o644]],
+  )
+})
+
+test('capture without a mode keeps the current mode of an existing file', async () => {
+  const docs = await openCaptureDocs('session-capture-mode-keep')
+  await docs.capture({
+    writes: [{ path: '/run.sh', bytes: Buffer.from('#!/bin/sh\n'), mode: 0o755 }],
+    deletes: [],
+  })
+
+  const captured = await docs.capture({
+    writes: [{ path: '/run.sh', bytes: Buffer.from('#!/bin/sh\necho hi\n') }],
+    deletes: [],
+  })
+
+  assert.equal(captured.created, true)
+  assert.deepEqual(
+    (await docs.glob('/**')).map(entry => [entry.path, entry.mode]),
+    [['/run.sh', 0o755]],
+  )
+})
+
+test('capture rejects a mode other than 0o644 or 0o755 and commits nothing', async () => {
+  const docs = await openCaptureDocs('session-capture-mode-invalid')
+  const before = await pool.query<{ count: string }>(
+    'SELECT count(*)::text AS count FROM tuddo_commits WHERE tenant = $1',
+    [tenant],
+  )
+
+  await assert.rejects(
+    docs.capture({
+      writes: [{ path: '/run.sh', bytes: Buffer.from('#!/bin/sh\n'), mode: 0o777 as number as 0o755 }],
+      deletes: [],
+    }),
+    /Capture mode must be 0o644 or 0o755/,
+  )
+
+  const after = await pool.query<{ count: string }>(
+    'SELECT count(*)::text AS count FROM tuddo_commits WHERE tenant = $1',
+    [tenant],
+  )
+  assert.equal(after.rows[0]?.count, before.rows[0]?.count)
+  assert.deepEqual(await docs.glob('/**'), [])
+})

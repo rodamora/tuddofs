@@ -20,13 +20,25 @@
  * A test that needed a fourth verb, or an engine change, would be a seam bug.
  */
 import assert from 'node:assert/strict'
+import { chmod, lstat, readFile, symlink, writeFile } from 'node:fs/promises'
 import posix from 'node:path/posix'
 import test, { after, before, beforeEach } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { Pool } from 'pg'
 
 import { PermissionDeniedError, createTuddoFs, type SessionFileSystem, type WriteMode } from '../index.js'
-import { SyncTargetError, createSyncEngine, migrate, type SyncEngine, type SyncTarget } from '../internal.js'
+import {
+  SyncFencedError,
+  SyncLimitError,
+  SyncTargetError,
+  createSyncEngine,
+  migrate,
+  type ExecResult,
+  type SyncEngine,
+  type SyncSession,
+  type SyncTarget,
+} from '../internal.js'
 
 /** What `stat` has to answer for the matrix, on any target. */
 export interface WorkspaceStat {
@@ -74,6 +86,65 @@ export interface KillMatrixWorkspace {
   dispose(): Promise<void>
 }
 
+/** `node:fs` is the out-of-band hand that shell tools and host processes would be. */
+export const localDisk: WorkspaceDisk = {
+  async readText(path) {
+    return readFile(path, 'utf8')
+  },
+  async writeText(path, content) {
+    await writeFile(path, content)
+  },
+  async stat(path) {
+    // lstat, never stat: a planted symlink must be observable as itself.
+    const stats = await lstat(path).catch(() => undefined)
+    return stats === undefined ? undefined : { mtimeMs: stats.mtimeMs, mode: stats.mode }
+  },
+  async symlink(existingPath, linkPath) {
+    await symlink(existingPath, linkPath)
+  },
+  async chmod(path, mode) {
+    await chmod(path, mode)
+  },
+}
+
+/**
+ * A local target that can be taken away. The kill is simulated because a local
+ * directory has no daemon to kill — the SSH harness kills a real one, which is
+ * exactly why the same matrix runs there too.
+ */
+export function killable(target: SyncTarget): { target: SyncTarget; kill: () => void; revive: () => void } {
+  let killed = false
+  const alive = (): void => {
+    if (killed) throw new Error('target killed')
+  }
+  return {
+    kill: () => {
+      killed = true
+    },
+    revive: () => {
+      killed = false
+    },
+    target: {
+      async exec(cmd, opts) {
+        alive()
+        return target.exec(cmd, opts)
+      },
+      async readFile(path) {
+        alive()
+        return target.readFile(path)
+      },
+      async writeFile(path, bytes) {
+        alive()
+        return target.writeFile(path, bytes)
+      },
+      async mkdir(path) {
+        alive()
+        return target.mkdir(path)
+      },
+    },
+  }
+}
+
 /** Everything the matrix needs to know about a target implementation. */
 export interface KillMatrixHarness {
   /** Short label; appears in every test name. */
@@ -83,6 +154,11 @@ export interface KillMatrixHarness {
   create(): Promise<KillMatrixWorkspace>
   /** A target whose GNU coreutils probe fails, e.g. a busybox host (§7.3 phase 1 step 1). */
   createProbeFailureTarget(): Promise<{ root: string; target: SyncTarget }>
+  /**
+   * Wrap the session the engine is built on, e.g. behind a transport. Assertions
+   * keep the direct session, so the matrix checks the same database either way.
+   */
+  wrapSession?(session: SessionFileSystem): SyncSession
   /** Torn down after the whole matrix. */
   dispose?(): Promise<void>
 }
@@ -157,6 +233,8 @@ export function runKillMatrix(harness: KillMatrixHarness): void {
   let captures: CaptureEvent[] = []
   let failures: FailureEvent[] = []
   let skipped: SkippedEvent[] = []
+  type SkipReport = { mountKey: string; paths: readonly string[]; reason: string }
+  let reports: SkipReport[] = []
 
   before(async () => migrate(pool))
   beforeEach(async () => {
@@ -165,6 +243,7 @@ export function runKillMatrix(harness: KillMatrixHarness): void {
     captures = []
     failures = []
     skipped = []
+    reports = []
     await pool.query(
       'TRUNCATE tuddo_heads, tuddo_refs, tuddo_commits, tuddo_tree_entries, tuddo_trees, tuddo_blobs RESTART IDENTITY CASCADE',
     )
@@ -216,18 +295,27 @@ export function runKillMatrix(harness: KillMatrixHarness): void {
     target: SyncTarget
   }
 
-  async function setup(sessionId: string, options: { withVirtual?: boolean } = {}): Promise<Fixture> {
+  type SetupOptions = { withVirtual?: boolean; wrap?: (inner: SyncTarget) => SyncTarget } & Partial<
+    Pick<Parameters<typeof createSyncEngine>[0], 'ignore' | 'limits' | 'retry'>
+  >
+
+  async function setup(sessionId: string, options: SetupOptions = {}): Promise<Fixture> {
+    const { withVirtual = true, wrap, ...engineOptions } = options
     const workspace = await harness.create()
     workspaces.push(workspace)
-    const session = await openSession(sessionId, options.withVirtual ?? true)
+    const session = await openSession(sessionId, withVirtual)
     const engine = createSyncEngine({
-      session,
-      target: workspace.target,
+      session: harness.wrapSession?.(session) ?? session,
+      target: wrap ? wrap(workspace.target) : workspace.target,
       root: workspace.root,
+      ...engineOptions,
       events: {
         onCapture: event => captures.push(event),
         onCaptureFailed: event => failures.push(event),
-        onReadOnlySkipped: event => skipped.push(event),
+        onSkipped: event => {
+          reports.push({ mountKey: event.mountKey, paths: event.paths, reason: event.reason })
+          if (event.reason === 'read-only') skipped.push({ mountKey: event.mountKey, paths: event.paths })
+        },
       },
     })
     return {
@@ -239,6 +327,34 @@ export function runKillMatrix(harness: KillMatrixHarness): void {
       controls: workspace.controls,
       target: workspace.target,
     }
+  }
+
+  /** A target whose hooks run before the matching verb, then delegate to `inner`. */
+  function wrapTarget(
+    inner: SyncTarget,
+    hooks: {
+      exec?: (cmd: string) => Promise<ExecResult | undefined>
+      read?: (paths: readonly string[]) => Promise<void>
+    },
+  ): SyncTarget {
+    const wrapped: SyncTarget = {
+      exec: async (cmd, opts) => (await hooks.exec?.(cmd)) ?? inner.exec(cmd, opts),
+      readFile: async path => {
+        await hooks.read?.([path])
+        return inner.readFile(path)
+      },
+      writeFile: (path, bytes) => inner.writeFile(path, bytes),
+      mkdir: path => inner.mkdir(path),
+      ...(inner.requiredBinaries === undefined ? {} : { requiredBinaries: inner.requiredBinaries }),
+    }
+    if (inner.writeFiles !== undefined) wrapped.writeFiles = (files, options) => inner.writeFiles!(files, options)
+    if (inner.readFiles !== undefined) {
+      wrapped.readFiles = async (paths, options) => {
+        await hooks.read?.(paths)
+        return inner.readFiles!(paths, options)
+      }
+    }
+    return wrapped
   }
 
   const named = (title: string): string => `[${harness.name}] ${title}`
@@ -891,5 +1007,299 @@ export function runKillMatrix(harness: KillMatrixHarness): void {
     assert.equal(failures[0]?.mountKey, 'project:docs')
     assert.ok(failures[0]?.error instanceof PermissionDeniedError)
     assert.equal(await session.mount('project:docs').read('/a.md'), 'v1')
+  })
+
+  test(named('a file that vanishes between listing and hashing is skipped while its siblings commit'), async () => {
+    let armed = false
+    let vanished = false
+    const { session, engine } = await setup('engine-vanish', {
+      wrap: inner =>
+        wrapTarget(inner, {
+          exec: async cmd => {
+            if (!armed || vanished || !cmd.includes('sha256sum')) return undefined
+            vanished = true
+            await inner.exec("rm -f 'project%3Adocs/gone.md'")
+            return undefined
+          },
+        }),
+    })
+    await session.mount('project:docs').write('/keep.md', 'v1')
+    await session.mount('project:docs').write('/gone.md', 'v1')
+    await engine.materialize()
+
+    armed = true
+    await engine.exec("printf v2 > 'project%3Adocs/keep.md' && printf v2 > 'project%3Adocs/gone.md'")
+    await engine.settle()
+
+    assert.equal(vanished, true)
+    assert.equal(await session.mount('project:docs').read('/keep.md'), 'v2')
+    assert.equal(await session.mount('project:docs').read('/gone.md'), 'v1')
+    assert.deepEqual(failures, [])
+    assert.ok(reports.some(report => report.reason === 'unreadable' && report.paths.includes('/gone.md')))
+    await engine.reconcile()
+    await assert.rejects(session.mount('project:docs').read('/gone.md'))
+  })
+
+  test(named('ignored directories stay off the branch and tracked files under them survive reconcile'), async () => {
+    const { session, engine } = await setup('engine-ignore')
+    await session.mount('project:docs').write('/node_modules/keep.js', 'kept')
+    await engine.materialize()
+
+    await engine.exec(
+      "mkdir -p 'project%3Adocs/node_modules/lib' 'project%3Adocs/.git' && printf dep > 'project%3Adocs/node_modules/lib/dep.js' && printf cfg > 'project%3Adocs/.git/config' && printf x > 'project%3Adocs/src.md'",
+    )
+    await engine.settle()
+
+    assert.equal(await session.mount('project:docs').read('/src.md'), 'x')
+    await assert.rejects(session.mount('project:docs').read('/node_modules/lib/dep.js'))
+    await assert.rejects(session.mount('project:docs').read('/.git/config'))
+    await engine.reconcile()
+    assert.equal(await session.mount('project:docs').read('/node_modules/keep.js'), 'kept')
+  })
+
+  test(named('the executable bit is captured both ways and materializes on a fresh workspace'), async () => {
+    const { session, engine } = await setup('engine-exec-bit')
+    await session.mount('project:docs').write('/run.sh', 'echo hi')
+    await engine.materialize()
+
+    await engine.exec("chmod +x 'project%3Adocs/run.sh'")
+    await engine.settle()
+    assert.equal((await session.mount('project:docs').stat('/run.sh')).mode, 0o755)
+
+    const fresh = await harness.create()
+    workspaces.push(fresh)
+    const freshEngine = createSyncEngine({ session, target: fresh.target, root: fresh.root })
+    await freshEngine.materialize()
+    assert.equal(
+      ((await fresh.disk.stat(posix.join(fresh.root, 'project%3Adocs', 'run.sh')))?.mode ?? 0) & 0o100,
+      0o100,
+    )
+
+    await engine.exec("chmod -x 'project%3Adocs/run.sh'")
+    await engine.settle()
+    assert.equal((await session.mount('project:docs').stat('/run.sh')).mode, 0o644)
+  })
+
+  test(named('a shell-created file with an old mtime is captured because its ctime changed'), async () => {
+    const { session, engine } = await setup('engine-old-mtime')
+    await engine.materialize()
+
+    await engine.exec("printf old > 'project%3Adocs/old.md' && touch -d '2001-01-01T00:00:00Z' 'project%3Adocs/old.md'")
+    await engine.settle()
+
+    assert.equal(await session.mount('project:docs').read('/old.md'), 'old')
+    assert.deepEqual(failures, [])
+  })
+
+  test(named('a second engine fences the first, which then refuses every verb and writes nothing'), async () => {
+    const { session, engine, workspace } = await setup('engine-fence')
+    await session.mount('project:docs').write('/a.md', 'v1')
+    await engine.materialize()
+    const successor = createSyncEngine({ session, target: workspace.target, root: workspace.root })
+    await successor.materialize()
+
+    await engine.exec("printf stale > 'project%3Adocs/a.md'")
+    await engine.settle()
+
+    assert.equal(failures.length, 1)
+    assert.ok(failures[0].error instanceof SyncFencedError)
+    await assert.rejects(engine.reconcile(), SyncFencedError)
+    await assert.rejects(engine.exec('true'), SyncFencedError)
+    assert.equal(await session.mount('project:docs').read('/a.md'), 'v1')
+
+    await successor.exec("printf fresh > 'project%3Adocs/a.md'")
+    await successor.settle()
+    assert.equal(await session.mount('project:docs').read('/a.md'), 'fresh')
+  })
+
+  test(
+    named('a filename that is not valid UTF-8 is reported invalid-path and never committed or deleted'),
+    async () => {
+      const { session, engine, workspace } = await setup('engine-invalid-path')
+      await session.mount('project:docs').write('/ok.md', 'v1')
+      await engine.materialize()
+
+      const invalid = 'project%%3Adocs/bad-\\377.md'
+      await engine.exec(`printf v2 > 'project%3Adocs/ok.md' && printf x > "$(printf '${invalid}')"`)
+      await engine.settle()
+
+      assert.equal(await session.mount('project:docs').read('/ok.md'), 'v2')
+      assert.ok(reports.some(report => report.mountKey === 'project:docs' && report.reason === 'invalid-path'))
+      assert.deepEqual(failures, [])
+      await engine.reconcile()
+      const probe = await workspace.target.exec(`test -f "$(printf '${invalid}')"`)
+      assert.equal(probe.exitCode, 0)
+    },
+  )
+
+  test(
+    named('a read-only mount restores a tampered file and leaves an agent-made file in place, reported'),
+    async () => {
+      const { session, engine, root, disk } = await setup('engine-readonly-restore')
+      grants['refs:public'] = 'direct'
+      await session.mount('refs:public').write('/policy.md', 'v1')
+      grants['refs:public'] = 'none'
+      await engine.materialize()
+      const mirror = posix.join(root, 'refs%3Apublic')
+
+      await engine.exec(
+        "chmod -R u+w 'refs%3Apublic' && printf tampered > 'refs%3Apublic/policy.md' && printf new > 'refs%3Apublic/intruder.md'",
+      )
+      await engine.settle()
+
+      assert.equal(await disk.readText(posix.join(mirror, 'policy.md')), 'v1')
+      assert.equal(await disk.readText(posix.join(mirror, 'intruder.md')), 'new')
+      assert.deepEqual(skipped.flatMap(event => event.paths).sort(), ['/intruder.md', '/policy.md'])
+      assert.equal(((await disk.stat(mirror))!.mode & 0o222) === 0, true)
+      await disk.chmod(mirror, 0o755)
+    },
+  )
+
+  test(named('a settled file is not rehashed once its stat fingerprint is trusted'), async () => {
+    let scans = 0
+    const { session, engine } = await setup('engine-trusted-stat', {
+      wrap: inner =>
+        wrapTarget(inner, {
+          exec: async cmd => {
+            if (cmd.includes('sha256sum')) scans += 1
+            return undefined
+          },
+        }),
+    })
+    await session.mount('project:docs').write('/a.md', 'v1')
+    await session.mount('project:docs').write('/b.md', 'v1')
+    await engine.materialize()
+
+    await sleep(1100)
+    await engine.reconcile()
+    await engine.reconcile()
+    scans = 0
+    await engine.reconcile()
+    assert.equal(scans, 0)
+  })
+
+  test(named('a workspace emptied behind the engine withholds the deletes until the host allows them'), async () => {
+    const { session, engine } = await setup('engine-mass-delete-withheld')
+    for (let i = 0; i < 12; i++) await session.mount('project:docs').write(`/f${i}.md`, 'v1')
+    await engine.materialize()
+
+    await engine.exec("rm -f 'project%3Adocs'/*.md")
+    await engine.reconcile()
+
+    assert.deepEqual(
+      reports.filter(report => report.reason === 'mass-delete').map(report => report.paths.length),
+      [12],
+    )
+    assert.equal(await session.mount('project:docs').read('/f0.md'), 'v1')
+    await engine.reconcile()
+    assert.equal(await session.mount('project:docs').read('/f0.md'), 'v1')
+    await engine.reconcile({ allowMassDelete: true })
+    await assert.rejects(session.mount('project:docs').read('/f0.md'))
+  })
+
+  test(
+    named('a restarted engine trusts the persisted fingerprints and hashes nothing on an unchanged workspace'),
+    async () => {
+      let scans = 0
+      const countScans = (inner: SyncTarget): SyncTarget =>
+        wrapTarget(inner, {
+          exec: async cmd => {
+            if (cmd.includes('sha256sum')) scans += 1
+            return undefined
+          },
+        })
+      const { session, engine, workspace } = await setup('engine-restart-trusted', { wrap: countScans })
+      await session.mount('project:docs').write('/a.md', 'v1')
+      await session.mount('project:docs').write('/b.md', 'v1')
+      await engine.materialize()
+      await sleep(1100)
+      await engine.reconcile()
+
+      const successor = createSyncEngine({ session, target: countScans(workspace.target), root: workspace.root })
+      await successor.materialize()
+      scans = 0
+      await successor.reconcile()
+      assert.equal(scans, 0)
+    },
+  )
+
+  test(named('a listing over limits.maxFiles rejects reconcile before any byte is committed'), async () => {
+    const { session, engine, root, disk } = await setup('engine-max-files', { limits: { maxFiles: 1 } })
+    await engine.materialize()
+    await disk.writeText(docsFile(root, 'a.md'), 'a')
+    await disk.writeText(docsFile(root, 'b.md'), 'b')
+
+    await assert.rejects(engine.reconcile(), SyncLimitError)
+    assert.deepEqual(captures, [])
+    await assert.rejects(session.mount('project:docs').read('/a.md'))
+  })
+
+  test(named('a file over limits.maxFileBytes is reported too-large and the branch version is kept'), async () => {
+    const { session, engine, root, disk } = await setup('engine-max-bytes', { limits: { maxFileBytes: 16 } })
+    await session.mount('project:docs').write('/big.md', 'small')
+    await engine.materialize()
+    await disk.writeText(docsFile(root, 'big.md'), 'x'.repeat(64))
+
+    await engine.reconcile()
+
+    assert.deepEqual(
+      reports.filter(report => report.reason === 'too-large').map(report => report.paths),
+      [['/big.md']],
+    )
+    assert.equal(await session.mount('project:docs').read('/big.md'), 'small')
+    assert.deepEqual(captures, [])
+  })
+
+  test(named('a failed listing is retried by the slot and commits without a new trigger'), async () => {
+    let failList = false
+    const { session, engine } = await setup('engine-list-retry', {
+      retry: { baseMs: 20 },
+      wrap: inner =>
+        wrapTarget(inner, {
+          exec: async cmd => {
+            if (!failList || !cmd.includes('-ignore_readdir_race')) return undefined
+            failList = false
+            return { exitCode: 1, output: 'simulated listing failure' }
+          },
+        }),
+    })
+    await session.mount('project:docs').write('/a.md', 'v1')
+    await engine.materialize()
+
+    failList = true
+    await engine.exec("printf v2 > 'project%3Adocs/a.md'")
+    for (let i = 0; i < 100 && (await session.mount('project:docs').read('/a.md')) !== 'v2'; i++) await sleep(20)
+
+    assert.equal(await session.mount('project:docs').read('/a.md'), 'v2')
+    assert.deepEqual(
+      failures.map(failure => failure.attempt),
+      [1],
+    )
+  })
+
+  test(named('a file rewritten between hashing and reading is in-flux, then committed by the next cycle'), async () => {
+    let armed = false
+    const { session, engine } = await setup('engine-in-flux', {
+      wrap: inner =>
+        wrapTarget(inner, {
+          read: async paths => {
+            if (!armed || !paths.some(path => path.endsWith('/flux.md'))) return
+            armed = false
+            await inner.exec("printf v3 > 'project%3Adocs/flux.md'")
+          },
+        }),
+    })
+    await session.mount('project:docs').write('/flux.md', 'v1')
+    await engine.materialize()
+
+    armed = true
+    await engine.exec("printf v2 > 'project%3Adocs/flux.md'")
+    await engine.settle()
+
+    assert.ok(reports.some(report => report.reason === 'in-flux' && report.paths.includes('/flux.md')))
+    assert.equal(await session.mount('project:docs').read('/flux.md'), 'v1')
+    engine.captureAfterExec()
+    await engine.settle()
+    assert.equal(await session.mount('project:docs').read('/flux.md'), 'v3')
   })
 }

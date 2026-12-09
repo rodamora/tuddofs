@@ -111,11 +111,11 @@ jobs:
       - name: Documentation compilation gate
         run: npm run gate:docs
       - name: Start MinIO
-        run: docker run --detach --name tuddofs-s3-release --env MINIO_ROOT_USER=minioadmin --env MINIO_ROOT_PASSWORD=minioadmin --publish 9000:9000 minio/minio:RELEASE.2024-12-18T13-15-44Z server /data
+        run: docker run --detach --name tuddofs-s3-release --env RUSTFS_ACCESS_KEY=minioadmin --env RUSTFS_SECRET_KEY=minioadmin --publish 9000:9000 rustfs/rustfs:1.0.7
       - name: Wait for MinIO
         run: |
           for attempt in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
+            if curl --fail --silent http://127.0.0.1:9000/health >/dev/null; then
               exit 0
             fi
             sleep 1
@@ -187,11 +187,11 @@ jobs:
       - name: Build
         run: npm run build
       - name: Start MinIO
-        run: docker run --detach --name tuddofs-s3-release --env MINIO_ROOT_USER=minioadmin --env MINIO_ROOT_PASSWORD=minioadmin --publish 9000:9000 minio/minio:RELEASE.2024-12-18T13-15-44Z server /data
+        run: docker run --detach --name tuddofs-s3-release --env RUSTFS_ACCESS_KEY=minioadmin --env RUSTFS_SECRET_KEY=minioadmin --publish 9000:9000 rustfs/rustfs:1.0.7
       - name: Wait for MinIO
         run: |
           for attempt in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
+            if curl --fail --silent http://127.0.0.1:9000/health >/dev/null; then
               exit 0
             fi
             sleep 1

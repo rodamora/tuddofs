@@ -22,19 +22,19 @@ The moat: competitors treat files as agent scratch. Here files are **governed us
 
 ## 2. Requirements
 
-| #   | Requirement                                                                                                            | Status                                                   |
-| --- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| R1  | Concurrent agents on the same user's data — isolated, merge with honest conflicts                                      | shipped                                                  |
-| R2  | One FS contract for both runtimes: in-process agent AND sandboxed/remote agent                                         | shipped (session API + sync engine, §7)                  |
-| R3  | Real files inside a workspace so shell tools (bash, grep, any binary) work natively                                    | shipped (§7)                                             |
-| R4  | Durable per operation; workspace death loses at most the exec in flight                                                | shipped (§7.5 kill matrix, both targets)                 |
-| R5  | Multi-source mounts in one agent view; mount vocabulary is the host's                                                  | shipped                                                  |
-| R6  | Agent confined to the executing user's grants, resolved live, on every operation                                       | shipped                                                  |
-| R7  | Versioned + attributed (user, agent, run) + restorable — structurally                                                  | shipped                                                  |
-| R8  | Small working sets (dozens of files); correctness over throughput                                                      | design stance, unchanged                                 |
-| R9  | Standalone npm package, zero hard runtime deps; pool/storage/logger/grants injected                                    | shipped                                                  |
-| R10 | Coexists with host product surfaces via events (`onCommit`) and virtual mounts — the package never knows its listeners | shipped                                                  |
-| R11 | Large binaries/media streamed via presigned object-storage I/O, never through server memory                            | shipped (§8)                                             |
+| #   | Requirement                                                                                                            | Status                                   |
+| --- | ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| R1  | Concurrent agents on the same user's data — isolated, merge with honest conflicts                                      | shipped                                  |
+| R2  | One FS contract for both runtimes: in-process agent AND sandboxed/remote agent                                         | shipped (session API + sync engine, §7)  |
+| R3  | Real files inside a workspace so shell tools (bash, grep, any binary) work natively                                    | shipped (§7)                             |
+| R4  | Durable per operation; workspace death loses at most the exec in flight                                                | shipped (§7.5 kill matrix, both targets) |
+| R5  | Multi-source mounts in one agent view; mount vocabulary is the host's                                                  | shipped                                  |
+| R6  | Agent confined to the executing user's grants, resolved live, on every operation                                       | shipped                                  |
+| R7  | Versioned + attributed (user, agent, run) + restorable — structurally                                                  | shipped                                  |
+| R8  | Small working sets (dozens of files); correctness over throughput                                                      | design stance, unchanged                 |
+| R9  | Standalone npm package, zero hard runtime deps; pool/storage/logger/grants injected                                    | shipped                                  |
+| R10 | Coexists with host product surfaces via events (`onCommit`) and virtual mounts — the package never knows its listeners | shipped                                  |
+| R11 | Large binaries/media streamed via presigned object-storage I/O, never through server memory                            | shipped (§8)                             |
 
 ## 3. Architecture — five layers
 
@@ -229,7 +229,7 @@ There is no host tool loop to piggyback on. The engine exposes callbacks; the em
 interface SyncEngineEvents {
   onCapture(e: { mountKey: string; commitSha: string; paths: readonly string[] }): void
   onCaptureFailed(e: { mountKey?: string; attempt: number; error: Error }): void
-  onReadOnlySkipped(e: { mountKey: string; paths: readonly string[] }): void
+  onSkipped(e: { mountKey: string; paths: readonly string[]; reason: SkipReason; error?: Error }): void
 }
 ```
 
@@ -241,7 +241,7 @@ A failed scan is an error event, never an empty diff. Silently treating exec fai
 
 **Phase 1 — materialize (acquire):**
 
-1. Precondition probe: `exec("sha256sum --version && find --version")` — GNU coreutils required (busybox lacks `--zero`). Fail loudly at acquire, not silently at capture.
+1. Precondition probe: `exec("sha256sum --version && find --version && xargs --version && date --version && touch --version")`, plus `curl` under presigned transport, `cp` under `cacheDir`, and the target's `requiredBinaries`. GNU coreutils required (busybox lacks `--zero` and `-printf`). Fail loudly at acquire, not silently at capture.
 2. Per mount: write branch-view files under `<root>/<mountKey>/…`; `chmod -R a-w` read-only mounts; verify (spot-check shas); write hydrated marker LAST; seed index; `touch` stamp. **AMENDED at S1:** the acquire stamp uses the same backdated form as step 6 below, which puts it before the files hydration just wrote, so the first incremental scan re-hashes them once and commits nothing. That waste is deliberate. Stamping from the hydration marker's own mtime removes it and breaks capture: `find -newer` is STRICTLY newer, the marker and the agent's first writes land in the same coarse filesystem tick, and those writes then never reach a Phase-3 scan — measured, three kill-matrix cases go silent. Re-hydrating a frozen mount unfreezes it with `chmod -R a-w,u+w`, the exact inverse of the freeze over the mirror's two legal states (no write bit; owner write only).
 
 **AMENDED at S4:** hydration uses `writeFiles` when the target declares it,
@@ -249,19 +249,18 @@ with the engine's 32 MiB chunk bound; targets without the optional verb keep the
 per-file fallback. Under the declared `transport: 'presigned'`, object-backed
 branch entries arrive through target-direct presigned GETs, while inline blobs
 remain on the relay path. The verify sample is unchanged: read back from the
-target and compare hashes before the marker is written.
-3. Warm re-acquire: liveness probe + index check only — NEVER a per-file probe.
+target and compare hashes before the marker is written. 3. Warm re-acquire: liveness probe + index check only — NEVER a per-file probe.
 
 **Phase 2 — write-through (file tools):** kernel commit first (§4.5) → index update → mirror `writeFile` (async; on failure mark path dirty → re-materialize on next touch). Grant refusal happens before the commit; nothing touches disk.
 
 **Phase 3 — exec capture** (after every shell-capable call; fire-and-forget; ONE in flight per target, extra triggers coalesce to exactly one follow-up; the slot is RELEASED on failure as well as success):
 
-1. `scanStart = now()`. One exec. **AMENDED at S1:** the illustrative pipeline `find … -print0 | xargs -0 -r sha256sum --zero` is REPLACED by `cd <root> && find <mountDirs> -type f -newer .tuddofs-stamp -print0 > .tuddofs/scan && xargs -0 -r sha256sum --zero < .tuddofs/scan`. A pipeline reports `xargs`' exit status, so a failed `find` — a deleted mirror directory, a permission change — would arrive as exit 0 with no records, which is precisely the "empty diff" §7.2 forbids. The scratch list is engine-owned and lives outside every mount mirror.
+1. `scanStart = now()`. One listing exec: `find <mountDirs> -ignore_readdir_race <ignore prune> \( -type f -o -type l \) -printf '%y\0%s\0%T@\0%C@\0%i\0%m\0%p\0'`, selecting by `-cnewer .tuddofs-stamp` on the first cycle of a process and by `-newerct` against the in-memory watermark afterwards (ctime, so preserved old mtimes are seen). The listing also reports the owner id and the target clock. A file's stat fingerprint (size, mtime, ctime, inode) is trusted only when its ctime is more than one second older than the listing clock; untrusted files are hashed in one `sha256sum --zero` exec fed by `xargs -0 -r` on NUL stdin. The scratch list is engine-owned and lives outside every mount mirror.
 2. Parse NUL-terminated records. REJECT any path that, after normalization, escapes its mount dir — the target is untrusted input.
 3. Diff against index. Same sha → drop.
 4. Fetch changed bytes (`readFile`; large blobs: §8.2 presigned path). **Recompute sha server-side on fetched bytes** — never trust the target-reported sha for commit identity.
-5. One commit per touched mount (§4.5 batch form, `op='capture'`, run attribution); apply the §4.3 capture rule — a captured path implying a directory over a head file includes that file's deletion in the same commit. Read-only mounts: skip + `onReadOnlySkipped`.
-6. `touch -d @<scanStart - 1s> .tuddofs-stamp`. Files written during the scan re-appear next cycle; sha-diff makes re-capture a no-op. **AMENDED at S1:** the stamp trails `scanStart` by a one-second granularity margin. Filesystem mtimes come from a coarse clock (Linux rounds down to the last tick, older filesystems to the last second) while the engine's clock is fine-grained, so a write that happens strictly AFTER an exact stamp can still record an mtime before it and vanish from `find -newer`. §7.4 requires under-capture to be impossible and accepts over-capture as a sha no-op; an exact stamp delivers the opposite.
+5. One commit per touched mount (§4.5 batch form, `op='capture'`, run attribution); apply the §4.3 capture rule — a captured path implying a directory over a head file includes that file's deletion in the same commit. Read-only mounts: changed paths reported through `onSkipped` with reason `read-only` and restored from the branch. Other skip reasons (`symlink`, `too-large`, `in-flux`, `unreadable`, `invalid-path`, `error`) are reported the same way; each (path, reason) once until a full scan sees it clear.
+6. Watermark: `scanStart - 1s` when the cycle was complete. A cycle that deferred a path (`in-flux`) or failed keeps the old watermark, and the capture slot re-runs it with exponential backoff (`retry`, default 500 ms doubling to 30 s, six attempts). Files written during the scan re-appear next cycle; sha-diff makes re-capture a no-op. **AMENDED at S1:** the watermark trails `scanStart` by a one-second granularity margin, for the same reason as the trusted-fingerprint margin above.
 
 **Phase 4 — turn-end reconcile (authoritative):** full scan (no `-newer`), capture stragglers, then deletes: path in index, absent on disk → deletion in the commit. Straggler guard: a path whose disk sha ≠ index sha is a capture candidate ONLY if the disk sha also ≠ that path's PREVIOUS head sha; if disk == previous head, the Phase-2 mirror write never landed — re-materialize the path instead of committing, or reconcile reverts the agent's own tool write. Anything the host wants to do per-commit rides `onCommit` — there is no special-cased path handling in the engine.
 
@@ -290,6 +289,24 @@ target and compare hashes before the marker is written.
 - Killed exec loses at most itself; reconcile recovers everything on disk.
 - Capture failure re-triggers and surfaces via `onCaptureFailed`; N failures never wedge the slot.
 - Hostile-input suite: path escapes, quoting collapse, symlink exfiltration attempt, mount-escape in scan output.
+
+### 7.6 Remote session adapter (SHIPPED; runtime adapter, not a target)
+
+The adapter carries the session verbs an engine calls (§7 `SyncSession`) from an engine with no database credentials to a host that holds them. It sits beside the targets, not on the §7.1 seam, and adds no provider code. Invariants:
+
+- The host opens the session for an authenticated actor; the peer names no actor, tenant, or session. Grants are evaluated on the host for every operation.
+- The operation set is closed (`REMOTE_OPS`). An unknown op, an unknown argument, a body on an op that takes none, or a missing body on `write`/`capture` is rejected before the session is touched.
+- A `TuddoFsError` keeps its class, message, context, and fields across the wire. Any other error becomes a generic `InvariantError`; its text is logged on the host only.
+- Upload slots are held by the host under opaque ids, capped at 64 open and expired after 2 hours. `dispose()` discards every slot and refuses later requests.
+- A transport failure or malformed response surfaces as `SyncSessionUnavailableError`, which ends the capture cycle and leaves the retry to the capture slot.
+- Large-file bytes never cross the adapter; §8.2's presigned path is unchanged.
+
+### 7.7 Safeguards and persisted index (SHIPPED)
+
+- A full scan (`reconcile`) whose deletes reach `massDelete.minFiles` and exceed `massDelete.fraction` of the mount's tracked non-ignored paths commits the mount's writes and withholds every delete. Withheld paths keep their index entries and are reported as `onSkipped` reason `mass-delete`. Only `reconcile({ allowMassDelete: true })` releases them, for one cycle. `massDelete: false` disables the guard.
+- The index file `.tuddofs/index` is a cache, never a source of truth. It is written at the end of a reconcile whose fingerprints changed, and it is read in the same exec as the workspace state probe on warm re-acquire.
+- A persisted row is applied only when its sha equals the branch head's sha for that path. A malformed file is ignored and rewritten on the next reconcile. A failed write leaves the index dirty, and the next reconcile retries it.
+- The persisted index never replaces the listing. Every scan still decides what changed.
 
 ## 8. Large blobs (NORMATIVE; SHIPPED at S3)
 
@@ -378,8 +395,8 @@ Shipped work (kernel, session, grants, merge/staged/approver, restore, tags, pin
 | S0  | This spec; close shipped tasks against test evidence                                                                                                                                                                           | doc merged; task tracker reflects reality                                                                                                                                                                                                                                                                                                        |
 | S1  | Pre-work, lands FIRST: API surface diet (§6.2) + tree-coherence enforcement (§4.3: write rejection, merge-conflict validation, `verify()` audit). Then sync engine core (§7.1–7.4) + **local-directory target**; engine events | main entry exports exactly the §6.2 Tier-1 set (asserted by a test); README quickstart compiles against it; coherence property test (no op sequence yields an incoherent tree; merge of colliding coherent trees conflicts); kill matrix (§7.5) green in CI with zero infrastructure; §12 budgets measured and asserted against the local target |
 | S2  | SSH reference target; hostile-input suite at full strength                                                                                                                                                                     | same kill matrix over a real network target; quoting/escape tests                                                                                                                                                                                                                                                                                |
-| S3  | Large blobs (§8): session streaming + presign issuance; sync capture path; `@tuddo/s3` reference adapter                                                                                                                     | 2 GB MinIO round-trip, flat RSS, both paths; presign contract tests                                                                                                                                                                                                                |
-| S4  | Standalone hardening: host integration guide, GC/verify scheduling doc, semver/release pipeline, README↔`.d.ts` drift check; §12 measured on both targets; §15 closed | docs gate in CI (every doc example compiles; the documented programs run in a scratch container off the packed tarball); tag-driven release workflow gated on the Tier-1 export-set test, the docs gate, and a skip-free suite; §12 table carries measured local and network numbers |
+| S3  | Large blobs (§8): session streaming + presign issuance; sync capture path; `@tuddo/s3` reference adapter                                                                                                                       | 2 GB MinIO round-trip, flat RSS, both paths; presign contract tests                                                                                                                                                                                                                                                                              |
+| S4  | Standalone hardening: host integration guide, GC/verify scheduling doc, semver/release pipeline, README↔`.d.ts` drift check; §12 measured on both targets; §15 closed                                                          | docs gate in CI (every doc example compiles; the documented programs run in a scratch container off the packed tarball); tag-driven release workflow gated on the Tier-1 export-set test, the docs gate, and a skip-free suite; §12 table carries measured local and network numbers                                                             |
 
 Dependencies: S1→S2; S1→S3(capture half); S3(streaming half) is independent of S1; S0 first so tasks are cut against this spec.
 
@@ -398,15 +415,15 @@ For the count rows, a seam exec is `target.exec` plus one invocation of each
 declared batch verb; local `node:fs` fallback calls are not execs. The count is
 therefore a transport-shape assertion, not a latency proxy.
 
-| Op                      | Budget (asserted)                                                             | Local, measured | Network (ssh), measured |
-| ----------------------- | ----------------------------------------------------------------------------- | --------------- | ----------------------- |
-| Session read            | 1–3 ms (heads index; no per-read provider I/O)                                  | 0.41 ms         | target-independent      |
-| Session write           | 8–20 ms visible (mirror write off the critical path)                            | 1.61 ms         | 3.59 ms                 |
-| Exec capture            | 0 visible (async; one exec per cycle)                                           | 0.02 ms trigger | 0.04 ms trigger         |
-| Warm re-acquire         | ≤ 0.1 s local; one-to-two remote execs (asserted: ≤ 2 execs, 0 transfers, ≤ 1 s) on a network target      | 4.54 ms         | 244 ms                  |
-| Cold acquire (200 files)  | O(1) + ⌈bytes/32 MiB⌉ seam execs, never O(files)                         | 3 (25 MiB; 1 chunk)          | 5 (25 MiB; 1 write + 1 verify chunk) |
-| Capture cycle (50 changed small files) | 3 + ⌈changed bytes/32 MiB⌉ seam execs (≤ 4 under 32 MiB) | 2 (fallback scan + stamp)    | 4 (scan + size + 1 fetch + stamp)    |
-| One remote exec         | assumption row: 150–500 ms on a real network (asserted ≤ 500 ms on the fixture)  | —               | 115 ms                  |
+| Op                                     | Budget (asserted)                                                                                    | Local, measured           | Network (ssh), measured              |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------- | ------------------------------------ |
+| Session read                           | 1–3 ms (heads index; no per-read provider I/O)                                                       | 0.41 ms                   | target-independent                   |
+| Session write                          | 8–20 ms visible (mirror write off the critical path)                                                 | 1.61 ms                   | 3.59 ms                              |
+| Exec capture                           | 0 visible (async; one exec per cycle)                                                                | 0.02 ms trigger           | 0.04 ms trigger                      |
+| Warm re-acquire                        | ≤ 0.1 s local; one-to-two remote execs (asserted: ≤ 2 execs, 0 transfers, ≤ 1 s) on a network target | 4.54 ms                   | 244 ms                               |
+| Cold acquire (200 files)               | O(1) + ⌈bytes/32 MiB⌉ seam execs, never O(files)                                                     | 3 (25 MiB; 1 chunk)       | 5 (25 MiB; 1 write + 1 verify chunk) |
+| Capture cycle (50 changed small files) | 3 + ⌈changed bytes/32 MiB⌉ seam execs (≤ 4 under 32 MiB)                                             | 2 (fallback scan + stamp) | 4 (scan + size + 1 fetch + stamp)    |
+| One remote exec                        | assumption row: 150–500 ms on a real network (asserted ≤ 500 ms on the fixture)                      | —                         | 115 ms                               |
 
 Measured 2026-08-11 by a full `npm run test:integration` and `npm run test:ssh`, on a Ryzen 9 9950X3D with PostgreSQL 16 in Docker and the sshd fixture container over loopback. "Target-independent" rows never speak to a target — they are kernel-and-PostgreSQL work, and re-running them through an ssh suite would measure the same code twice and label the second number "SSH". Loopback is the FLOOR of the remote-exec assumption, never its ceiling: a WAN host adds its RTT to every remote-exec row, so the ssh assertions are ceilings on the fixture rather than promises about a datacenter.
 

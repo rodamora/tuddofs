@@ -225,6 +225,25 @@ test('§12 capture cycle exec count stays bounded at 50 changed files', async ()
   assert.ok(counted.counts.exec <= 3 + chunks, `capture cycle must be 3+chunks execs, measured ${counted.counts.exec}`)
 })
 
+test('§12 clean capture cycle costs exactly one exec', async () => {
+  const root = await freshRoot()
+  const session = await openSession('budget-clean-execs')
+  const counted = countExecs(createLocalDirectoryTarget({ root }))
+  const engine = createSyncEngine({ session, target: counted.target, root })
+  await session.mount('project:docs').write('/a.txt', 'before')
+  await engine.materialize()
+  // The racy-git margin compares ctime, which the platform clock sets and a test
+  // cannot backdate, so this integration test waits the margin out in real time.
+  const marginPassed = new Promise<void>(resolve => setTimeout(resolve, 1_100))
+  await marginPassed
+  engine.captureAfterExec()
+  await engine.settle()
+  counted.reset()
+  engine.captureAfterExec()
+  await engine.settle()
+  assert.equal(counted.counts.exec, 1)
+})
+
 test('§12 warm re-acquire stays inside 0.1 s', async () => {
   const root = await freshRoot()
   const session = await openSession('budget-warm')

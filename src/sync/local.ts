@@ -22,9 +22,11 @@
  *   `/etc/passwd` must never become a commit.
  */
 import { spawn } from 'node:child_process'
-import { constants as fsConstants } from 'node:fs'
+import { isUtf8 } from 'node:buffer'
+import { constants as fsConstants, mkdirSync, watch as fsWatch } from 'node:fs'
 import { mkdir as fsMkdir, open as fsOpen, realpath } from 'node:fs/promises'
 import { constants as osConstants } from 'node:os'
+import { sep } from 'node:path'
 import posix from 'node:path/posix'
 
 import { InvalidPathError } from '../validation.js'
@@ -177,6 +179,37 @@ export function createLocalDirectoryTarget(options: LocalDirectoryTargetOptions)
 
     async mkdir(path: string): Promise<void> {
       await fsMkdir(await confine(path), { recursive: true })
+    },
+
+    watch(onChange: (relativePath: string | null) => void): () => void {
+      mkdirSync(root, { recursive: true })
+      const watcher = fsWatch(root, { recursive: true })
+      let stopped = false
+      /** Report a watcher filename as a root-relative POSIX path, or null when unusable. */
+      const report = (filename: string | Buffer | null | undefined): void => {
+        let relativePath: string | null = null
+        if (filename !== null && filename !== undefined) {
+          const raw = Buffer.isBuffer(filename) ? (isUtf8(filename) ? filename.toString('utf8') : null) : filename
+          if (raw !== null) {
+            const name = sep === '/' ? raw : raw.split(sep).join('/')
+            relativePath = posix.isAbsolute(name) ? posix.relative(root, name) : name
+          }
+        }
+        try {
+          onChange(relativePath)
+        } catch {
+          // The engine owns change handling; a throwing subscriber must not
+          // escape the fs event callback and take the process down.
+        }
+      }
+      watcher.on('change', (_event, filename) => report(filename))
+      // A broken watch is not an engine failure: the scan stays authoritative.
+      watcher.on('error', () => watcher.close())
+      return () => {
+        if (stopped) return
+        stopped = true
+        watcher.close()
+      }
     },
   }
 }
