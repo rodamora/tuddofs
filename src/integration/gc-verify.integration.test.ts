@@ -787,9 +787,9 @@ test('gc removes settled branch refs and heads atomically after retention', asyn
   })
   await pool.query(
     `UPDATE tuddo_refs
-     SET state = 'merged', settled_at = now() - interval '8 days'
+     SET state = 'merged', settled_at = $3
      WHERE tenant = $1 AND name = $2`,
-    [tenant, branch.ref],
+    [tenant, branch.ref, new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000)],
   )
 
   const result = await fs.gc({
