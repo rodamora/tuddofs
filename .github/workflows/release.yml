@@ -140,11 +140,13 @@ jobs:
       # Keeps its scripts on purpose: `prepublishOnly` re-runs build and gates
       # in the process that uploads, which is also what stops a laptop publish
       # from skipping them. MinIO is still up for it — see the header.
+      # Trusted publishing: npm exchanges this job's GitHub OIDC identity for a one-off publish credential, so
+      # there is no token to expire. It needs npm 11.5.1 or later; Node 22 ships npm 10.
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry-run != 'true'
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm install --global npm@^11.5.1
+          npm publish --provenance --access public
       - name: Stop MinIO
         if: always()
         run: docker rm --force tuddofs-s3-release
@@ -207,9 +209,9 @@ jobs:
       # below, which is what a manual publish from a laptop also gets.
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/s3-v') && github.event.inputs.dry-run != 'true'
-        run: npm publish --workspace @tuddo/s3 --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm install --global npm@^11.5.1
+          npm publish --workspace @tuddo/s3 --provenance --access public
       - name: Stop MinIO
         if: always()
         run: docker rm --force tuddofs-s3-release
