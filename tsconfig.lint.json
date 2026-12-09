@@ -1,5 +1,12 @@
 {
   "extends": "./tsconfig.typecheck.json",
+  "compilerOptions": {
+    // Lint runs before build, so the examples' package imports resolve to source rather than to a dist that does not exist yet.
+    "paths": {
+      "tuddofs": ["./src/index.ts"],
+      "tuddofs/internal": ["./src/internal.ts"]
+    }
+  },
   "include": ["src", "scripts", "examples", "packages/s3/src", "packages/s3/test"],
   "exclude": []
 }
